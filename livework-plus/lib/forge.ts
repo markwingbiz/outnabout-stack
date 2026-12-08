@@ -7,6 +7,10 @@
 // private tables with no Edge Function; their screens write via direct
 // Supabase client calls gated by the operator-only RLS policies from
 // relationship-migration.sql.
+// EXCEPTION (Forge shared bridge): messages on job-linked threads are
+// written by direct Supabase insert into forge_messages — see
+// sendBridgeMessage below. Threads without a job_id keep using
+// forge-command.
 // No secrets, no hardcoded URLs except EXPO_PUBLIC_SUPABASE_URL.
 import { useEffect, useState } from "react";
 import { supabase } from "./supabase";
@@ -20,6 +24,10 @@ export type ForgeThreadRow = {
   status: string | null;
   funnel_id: string | null;
   created_at: string | null;
+  /** Job this thread is attached to (shared/production threads), if any. */
+  job_id: string | null;
+  /** Bridge participants (jsonb), e.g. ["mark", "chatgpt", "forge"]. */
+  participants: unknown;
 };
 
 export type ForgeJobRow = {
@@ -40,13 +48,137 @@ export type ForgeJobRow = {
   completed_at: string | null;
 };
 
+/** One attachment on a bridge message (forge_messages.attachments jsonb). */
+export type ForgeMessageAttachment = {
+  type: "image" | "video" | "file";
+  title: string | null;
+  url: string;
+  expires_at: string | null;
+};
+
+/** Delivery states recorded on forge_messages.delivery_state. */
+export type ForgeDeliveryState =
+  | "queued"
+  | "received"
+  | "working"
+  | "blocked"
+  | "completed"
+  | "failed";
+
 export type ForgeMessageRow = {
   id: string;
   thread_id: string | null;
   role: string;
   content: string;
   created_at: string;
+  /** Bridge sender id ('mark'|'chatgpt'|'Muse'|'forge'|'worker:<slug>'). Null on legacy rows. */
+  sender: string | null;
+  /** Bridge recipient id (sender value set plus 'team'). Null on legacy rows. */
+  recipient: string | null;
+  reply_to: string | null;
+  job_id: string | null;
+  attachments: ForgeMessageAttachment[] | null;
+  delivery_state: ForgeDeliveryState | string | null;
+  client_message_id: string | null;
+  processed_at: string | null;
+  error_text: string | null;
 };
+
+/** Display label for a bridge sender; legacy rows fall back to role. */
+export function messageSenderLabel(msg: Pick<ForgeMessageRow, "sender" | "role">): string {
+  switch (msg.sender) {
+    case "mark":
+      return "Mark";
+    case "chatgpt":
+      return "ChatGPT";
+    case "Muse":
+      return "Muse";
+    case "forge":
+      return "Forge";
+    case "worker:artscout":
+      return "ArtScout";
+    case "worker:ward":
+      return "Ward";
+    default:
+      break;
+  }
+  if (msg.sender) {
+    // Unknown worker:<slug> senders still get a readable label.
+    if (msg.sender.startsWith("worker:")) {
+      const slug = msg.sender.slice("worker:".length);
+      return slug ? slug.charAt(0).toUpperCase() + slug.slice(1) : "Worker";
+    }
+    return msg.sender;
+  }
+  return msg.role === "user" ? "Mark" : "Forge";
+}
+
+/** Recipient choices for the composer on job-linked (shared) threads. */
+export const BRIDGE_RECIPIENTS: { value: string; label: string }[] = [
+  { value: "chatgpt", label: "ChatGPT" },
+  { value: "Muse", label: "Muse" },
+  { value: "forge", label: "Forge" },
+  { value: "worker:artscout", label: "ArtScout" },
+  { value: "worker:ward", label: "Ward" },
+  { value: "team", label: "Everyone" },
+];
+
+/** Narrow an unknown attachments value to the typed array (defensive). */
+export function asAttachments(v: unknown): ForgeMessageAttachment[] {
+  if (!Array.isArray(v)) return [];
+  const out: ForgeMessageAttachment[] = [];
+  for (const item of v) {
+    if (!isRecord(item)) continue;
+    const type = item.type;
+    const url = item.url;
+    if ((type !== "image" && type !== "video" && type !== "file") || typeof url !== "string") {
+      continue;
+    }
+    out.push({
+      type,
+      title: typeof item.title === "string" ? item.title : null,
+      url,
+      expires_at: typeof item.expires_at === "string" ? item.expires_at : null,
+    });
+  }
+  return out;
+}
+
+/**
+ * Send a message on a job-linked (shared bridge) thread.
+ *
+ * This direct insert into forge_messages is the bridge's documented
+ * exception to the Edge-Function convention stated at the top of this
+ * file: the shared bridge has no Edge Function, and the write is governed
+ * by the forge_messages RLS policies (fm_insert_own / operator policies).
+ * Threads WITHOUT a job_id must keep using forge-command — this helper is
+ * only for job-linked threads. client_message_id is unique when set, so a
+ * retried send cannot duplicate the message.
+ */
+export async function sendBridgeMessage(args: {
+  threadId: string;
+  jobId: string;
+  recipient: string;
+  content: string;
+}): Promise<void> {
+  if (!supabase) {
+    throw new Error(
+      "Supabase is not configured. Set EXPO_PUBLIC_SUPABASE_URL and EXPO_PUBLIC_SUPABASE_ANON_KEY.",
+    );
+  }
+  const { error } = await supabase.from("forge_messages").insert({
+    thread_id: args.threadId,
+    role: "user",
+    sender: "mark",
+    recipient: args.recipient,
+    content: args.content,
+    job_id: args.jobId,
+    client_message_id: newIdempotencyKey(),
+    delivery_state: "queued",
+    attachments: [],
+  });
+  if (error) throw new Error(error.message);
+}
 
 export type ForgeTaskRow = {
   id: string;
@@ -781,3 +913,10 @@ export function usePolling(callback: () => void, ms: number, enabled = true): vo
 
 /** Poll interval for Forge / Jobs / Approvals list + detail screens. */
 export const POLL_INTERVAL_MS = 30_000;
+
+/**
+ * Fallback poll interval for the shared bridge thread screen, used
+ * alongside the realtime subscription in case realtime is unavailable
+ * on device.
+ */
+export const BRIDGE_POLL_INTERVAL_MS = 5_000;

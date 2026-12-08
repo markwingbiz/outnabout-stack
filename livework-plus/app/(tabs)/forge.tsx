@@ -256,7 +256,16 @@ function ForgeContent() {
                   <Text style={styles.threadTitle} numberOfLines={2}>
                     {thread.title || "Untitled thread"}
                   </Text>
-                  <StatusBadge status={thread.status} />
+                  <View style={styles.threadBadges}>
+                    {!!thread.job_id && (
+                      <View style={[styles.badge, styles.productionBadge]}>
+                        <Text style={[styles.badgeText, styles.productionBadgeText]}>
+                          Production
+                        </Text>
+                      </View>
+                    )}
+                    <StatusBadge status={thread.status} />
+                  </View>
                 </View>
                 <Text style={styles.meta}>
                   {formatDate(thread.created_at)} · {threadJobs.length}{" "}
@@ -334,6 +343,9 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
   },
   badgeText: { fontSize: 10, fontWeight: "900" },
+  threadBadges: { flexDirection: "row", alignItems: "center", gap: 6 },
+  productionBadge: { borderColor: THEME.purpleBright, backgroundColor: "rgba(168,85,247,0.15)" },
+  productionBadgeText: { color: THEME.purpleBright },
   loadMoreBtn: {
     alignSelf: "center",
     backgroundColor: "rgba(255,255,255,0.07)",

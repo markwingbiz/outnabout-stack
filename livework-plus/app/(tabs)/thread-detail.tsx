@@ -5,6 +5,14 @@
 // forge-command with thread_id set (forge-command already supports reusing
 // a thread — no backend change needed). "Approve all pending" decides each
 // pending approval through forge-approve, one at a time — no bypass.
+//
+// Shared bridge threads (thread has a job_id): the composer gains a
+// recipient picker and sends by direct forge_messages insert via
+// sendBridgeMessage (see lib/forge.ts for the RLS-governed exception).
+// Messages show sender labels, delivery-state chips, and attachments.
+// While the screen is focused, a realtime subscription on forge_messages
+// (filtered to this thread) refetches on any insert/update, with a
+// 5-second polling fallback in case realtime is unavailable on device.
 import React, { useCallback, useEffect, useState } from "react";
 import {
   View,
@@ -16,22 +24,30 @@ import {
   TextInput,
   ActivityIndicator,
   Alert,
+  Image,
+  Linking,
 } from "react-native";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { THEME } from "../../lib/theme";
 import { supabase } from "../../lib/supabase";
 import ForgeGate from "../../components/ForgeGate";
 import {
+  BRIDGE_POLL_INTERVAL_MS,
+  BRIDGE_RECIPIENTS,
   POLL_INTERVAL_MS,
+  asAttachments,
   asRecord,
   callForge,
   decideApproval,
   formatDate,
+  messageSenderLabel,
   newIdempotencyKey,
   normalizeStatus,
+  sendBridgeMessage,
   usePolling,
   type ApprovalRow,
   type ForgeJobRow,
+  type ForgeMessageAttachment,
   type ForgeMessageRow,
   type ForgeTaskRow,
   type ForgeThreadRow,
@@ -78,6 +94,64 @@ function planSteps(job: ForgeJobRow): PlanStep[] {
   });
 }
 
+/** Delivery-state chip, driven only by the recorded delivery_state. */
+function DeliveryChip({ state }: { state: string | null | undefined }) {
+  if (!state) return null;
+  const s = state.toLowerCase();
+  const color =
+    s === "completed"
+      ? THEME.green
+      : s === "received" || s === "working"
+        ? THEME.blue
+        : s === "blocked" || s === "failed"
+          ? THEME.pink
+          : s === "queued"
+            ? THEME.orange
+            : THEME.textMuted;
+  const label = s.charAt(0).toUpperCase() + s.slice(1);
+  return (
+    <View style={[styles.badge, { borderColor: color }]}>
+      <Text style={[styles.badgeText, { color }]}>{label}</Text>
+    </View>
+  );
+}
+
+function openAttachment(url: string) {
+  void Linking.openURL(url).catch(() => {
+    Alert.alert("Could not open link", "The link could not be opened on this device.");
+  });
+}
+
+/** Inline images; tappable preview/open rows for videos and files. */
+function MessageAttachments({ attachments }: { attachments: ForgeMessageAttachment[] }) {
+  if (attachments.length === 0) return null;
+  return (
+    <View style={styles.attachments}>
+      {attachments.map((att, i) => (
+        <View key={`${att.url}-${i}`}>
+          {att.type === "image" ? (
+            <Image source={{ uri: att.url }} style={styles.attachmentImage} resizeMode="cover" />
+          ) : (
+            <Pressable style={styles.attachmentRow} onPress={() => openAttachment(att.url)}>
+              <Text style={styles.attachmentRowText} numberOfLines={2}>
+                {att.type === "video" ? "▶  " : "📎  "}
+                {att.title || (att.type === "video" ? "Video" : "File")}
+              </Text>
+              <Text style={styles.attachmentAction}>{att.type === "video" ? "Play" : "Open"}</Text>
+            </Pressable>
+          )}
+          {!!att.title && att.type === "image" && (
+            <Text style={styles.attachmentTitle}>{att.title}</Text>
+          )}
+          {!!att.expires_at && (
+            <Text style={styles.attachmentExpiry}>Link expires {formatDate(att.expires_at)}</Text>
+          )}
+        </View>
+      ))}
+    </View>
+  );
+}
+
 const MESSAGE_PAGE = 200;
 
 export default function ThreadDetailScreen() {
@@ -105,6 +179,8 @@ function ThreadDetailContent() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [composer, setComposer] = useState("");
+  const [recipient, setRecipient] = useState("team");
+  const [focused, setFocused] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendNote, setSendNote] = useState<string | null>(null);
   const [approvingAll, setApprovingAll] = useState(false);
@@ -173,9 +249,56 @@ function ThreadDetailContent() {
     void refresh();
   }, [refresh]);
 
-  // Poll for new messages / job updates. Only list state is refreshed —
-  // the composer text is untouched.
-  usePolling(() => void refresh(), POLL_INTERVAL_MS, Boolean(threadId));
+  useFocusEffect(
+    useCallback(() => {
+      setFocused(true);
+      return () => setFocused(false);
+    }, []),
+  );
+
+  const isBridgeThread = Boolean(thread?.job_id);
+
+  // Live updates: realtime on forge_messages for this thread while the
+  // screen is focused; any insert/update refetches the transcript.
+  useEffect(() => {
+    if (!supabase || !threadId || !focused) return;
+    const client = supabase;
+    const channel = client
+      .channel(`forge-messages-${threadId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "INSERT",
+          schema: "public",
+          table: "forge_messages",
+          filter: `thread_id=eq.${threadId}`,
+        },
+        () => void refresh(),
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "forge_messages",
+          filter: `thread_id=eq.${threadId}`,
+        },
+        () => void refresh(),
+      )
+      .subscribe();
+    return () => {
+      void client.removeChannel(channel);
+    };
+  }, [threadId, focused, refresh]);
+
+  // Polling fallback while focused (5s on bridge threads in case realtime
+  // is unavailable on device; 30s elsewhere). Only list state is
+  // refreshed — the composer text is untouched.
+  usePolling(
+    () => void refresh(),
+    isBridgeThread ? BRIDGE_POLL_INTERVAL_MS : POLL_INTERVAL_MS,
+    Boolean(threadId) && focused,
+  );
 
   async function sendReply() {
     const text = composer.trim();
@@ -184,6 +307,20 @@ function ThreadDetailContent() {
     setError(null);
     setSendNote(null);
     try {
+      if (thread?.job_id) {
+        // Shared bridge thread: direct forge_messages insert (see
+        // sendBridgeMessage in lib/forge.ts).
+        await sendBridgeMessage({
+          threadId,
+          jobId: thread.job_id,
+          recipient,
+          content: text,
+        });
+        setComposer("");
+        setSendNote("Message sent.");
+        await refresh();
+        return;
+      }
       const resp = await callForge<{ job_id?: string; deduped?: boolean }>("forge-command", {
         text,
         thread_id: threadId,
@@ -277,14 +414,26 @@ function ThreadDetailContent() {
               <StatusBadge status={thread.status} />
             </View>
             <Text style={styles.meta}>{formatDate(thread.created_at)}</Text>
+            {!!thread.job_id && (
+              <Pressable
+                style={styles.jobLinkRow}
+                onPress={() =>
+                  router.push({
+                    pathname: "/(tabs)/job-detail",
+                    params: { id: thread.job_id as string },
+                  })
+                }
+              >
+                <Text style={styles.jobLinkLabel}>Job</Text>
+                <Text style={styles.jobLinkText}>Open job →</Text>
+              </Pressable>
+            )}
             <Pressable
               style={styles.refreshBtn}
               onPress={() => void refresh()}
               disabled={refreshing}
             >
-              <Text style={styles.refreshText}>
-                {refreshing ? "Refreshing…" : "Refresh ↻ · auto-refreshes every 30s"}
-              </Text>
+              <Text style={styles.refreshText}>{refreshing ? "Refreshing…" : "Refresh ↻"}</Text>
             </Pressable>
           </View>
 
@@ -293,13 +442,24 @@ function ThreadDetailContent() {
           {messages.length === 0 ? (
             <Text style={styles.muted}>No messages in this thread yet.</Text>
           ) : (
-            messages.map((msg) => (
-              <View key={msg.id} style={styles.message}>
-                <Text style={styles.messageRole}>{msg.role.toUpperCase()}</Text>
-                <Text style={styles.messageText}>{msg.content}</Text>
-                <Text style={styles.messageTime}>{formatDate(msg.created_at)}</Text>
-              </View>
-            ))
+            messages.map((msg) => {
+              const attachments = asAttachments(msg.attachments);
+              const showError =
+                (msg.delivery_state === "blocked" || msg.delivery_state === "failed") &&
+                !!msg.error_text;
+              return (
+                <View key={msg.id} style={styles.message}>
+                  <View style={styles.messageHeader}>
+                    <Text style={styles.messageRole}>{messageSenderLabel(msg)}</Text>
+                    <DeliveryChip state={msg.delivery_state} />
+                  </View>
+                  <Text style={styles.messageText}>{msg.content}</Text>
+                  <MessageAttachments attachments={attachments} />
+                  {showError && <Text style={styles.messageError}>{msg.error_text}</Text>}
+                  <Text style={styles.messageTime}>{formatDate(msg.created_at)}</Text>
+                </View>
+              );
+            })
           )}
           {messages.length >= messageLimit && (
             <Pressable style={styles.loadMoreBtn} onPress={() => setMessageLimit((v) => v + MESSAGE_PAGE)}>
@@ -309,6 +469,28 @@ function ThreadDetailContent() {
 
           {/* Per-thread composer */}
           <View style={styles.card}>
+            {isBridgeThread && (
+              <>
+                <Text style={styles.recipientLabel}>Send to</Text>
+                <View style={styles.recipientRow}>
+                  {BRIDGE_RECIPIENTS.map((r) => {
+                    const active = recipient === r.value;
+                    return (
+                      <Pressable
+                        key={r.value}
+                        style={[styles.chip, active && styles.chipActive]}
+                        onPress={() => setRecipient(r.value)}
+                        disabled={sending}
+                      >
+                        <Text style={[styles.chipText, active && styles.chipTextActive]}>
+                          {r.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </>
+            )}
             <TextInput
               style={styles.input}
               placeholder="Reply in this thread…"
@@ -460,9 +642,56 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     padding: 10,
   },
+  messageHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
   messageRole: { color: THEME.purpleBright, fontSize: 10, fontWeight: "900" },
   messageText: { color: "#fff", fontSize: 13, lineHeight: 18, marginTop: 3 },
+  messageError: { color: THEME.pink, fontSize: 12, lineHeight: 17, marginTop: 6 },
   messageTime: { color: THEME.textFaint, fontSize: 11, marginTop: 4 },
+  attachments: { gap: 8, marginTop: 8 },
+  attachmentImage: { width: "100%", height: 200, borderRadius: 10 },
+  attachmentRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    backgroundColor: "rgba(255,255,255,0.07)",
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  attachmentRowText: { color: "#fff", fontSize: 13, flex: 1 },
+  attachmentAction: { color: THEME.purpleBright, fontSize: 12, fontWeight: "800" },
+  attachmentTitle: { color: THEME.textMuted, fontSize: 12, marginTop: 4 },
+  attachmentExpiry: { color: THEME.textFaint, fontSize: 11, marginTop: 3 },
+  jobLinkRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    backgroundColor: "rgba(255,255,255,0.07)",
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginTop: 10,
+  },
+  jobLinkLabel: { color: "#fff", fontSize: 13, fontWeight: "800" },
+  jobLinkText: { color: THEME.purpleBright, fontSize: 13, fontWeight: "800" },
+  recipientLabel: { color: THEME.textMuted, fontSize: 12, fontWeight: "800" },
+  recipientRow: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 8, marginBottom: 10 },
+  chip: {
+    borderWidth: 1,
+    borderColor: THEME.cardBorder,
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  chipActive: { backgroundColor: THEME.purpleDeep, borderColor: THEME.purpleDeep },
+  chipText: { color: THEME.textMuted, fontSize: 12, fontWeight: "800" },
+  chipTextActive: { color: "#fff" },
   loadMoreBtn: {
     alignSelf: "center",
     backgroundColor: "rgba(255,255,255,0.07)",
